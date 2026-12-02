@@ -8,12 +8,38 @@ on:
         required: true
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      apply:
+        description: Apply the saved plan after environment approval.
+        type: boolean
+        default: false
+      working_directory:
+        description: Terraform root module in the caller repository.
+        type: string
+        required: true
+      environment:
+        description: Planning environment. Apply uses the same name with an -apply suffix.
+        type: string
+        required: true
+      aws_region:
+        description: AWS region for the caller deployment.
+        type: string
+        required: true
+      aws_account_id:
+        description: AWS account the caller roles must belong to.
+        type: string
+        required: true
+      plan_s3_prefix:
+        description: Private S3 URI prefix for saved plans.
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: terraform-dev
+  group: terraform-${{ inputs.environment || 'dev' }}
   cancel-in-progress: false
 
 env:
@@ -23,11 +49,11 @@ env:
 
 jobs:
   plan:
-    name: Plan dev
+    name: Plan ${{ inputs.environment || 'dev' }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: dev
+    environment: ${{ inputs.environment || 'dev' }}
 
     permissions:
       contents: read
@@ -36,7 +62,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: Infra/environments/dev
+        working-directory: ${{ inputs.working_directory || 'Infra/environments/dev' }}
 
     outputs:
       plan_uri: ${{ steps.save.outputs.plan_uri }}
@@ -60,17 +86,22 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-          allowed-account-ids: "431445718171"
-          role-session-name: dev-plan-${{ github.run_id }}
+          aws-region: ${{ inputs.aws_region || vars.AWS_REGION }}
+          allowed-account-ids: ${{ inputs.aws_account_id || '431445718171' }}
+          role-session-name: ${{ inputs.environment || 'dev' }}-plan-${{ github.run_id }}
 
       - name: Initialize Terraform
         run: terraform init -input=false -lockfile=readonly
 
       - name: Validate Terraform
         run: terraform validate -no-color
-      - name: terraform state list
-        run: terraform state list
+      - name: Set caller Terraform variables
+        if: inputs.working_directory != '' && vars.TERRAFORM_TFVARS_JSON != ''
+        env:
+          TERRAFORM_TFVARS_JSON: ${{ vars.TERRAFORM_TFVARS_JSON }}
+        run: |
+          jq -e 'type == "object"' <<< "$TERRAFORM_TFVARS_JSON" > /dev/null
+          printf '%s\n' "$TERRAFORM_TFVARS_JSON" > github-actions.auto.tfvars.json
       - name: Generate saved plan
         id: plan
         run: |
@@ -98,8 +129,11 @@ jobs:
 
       - name: Save plan to S3
         id: save
+        env:
+          PLAN_S3_PREFIX: ${{ inputs.plan_s3_prefix || 's3://terraform-backend-mohit/pipeline-plans/dev' }}
+          PLAN_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
         run: |
-          plan_uri="s3://terraform-backend-mohit/pipeline-plans/dev/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}/tfplan"
+          plan_uri="${PLAN_S3_PREFIX%/}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}/tfplan"
           plan_sha256="$(sha256sum tfplan | awk '{print $1}')"
 
           aws s3 cp tfplan "$plan_uri" \
@@ -110,7 +144,7 @@ jobs:
           echo "plan_sha256=$plan_sha256" >> "$GITHUB_OUTPUT"
 
           {
-            echo "### Dev Terraform plan"
+            echo "### Terraform plan for ${PLAN_ENVIRONMENT}"
             echo
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo "- Changes: ${{ steps.plan.outputs.has_changes }}"
@@ -120,7 +154,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   apply:
-    name: Apply dev
+    name: Apply ${{ inputs.environment || 'dev' }}
     needs: plan
     if: >-
       github.ref == 'refs/heads/main' &&
@@ -128,7 +162,7 @@ jobs:
       needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 55
-    environment: dev-apply
+    environment: ${{ format('{0}-apply', inputs.environment || 'dev') }}
 
     permissions:
       contents: read
@@ -137,7 +171,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: Infra/environments/dev
+        working-directory: ${{ inputs.working_directory || 'Infra/environments/dev' }}
 
     steps:
       - name: Checkout planned commit
@@ -156,9 +190,9 @@ jobs:
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-          allowed-account-ids: "431445718171"
-          role-session-name: dev-apply-${{ github.run_id }}
+          aws-region: ${{ inputs.aws_region || vars.AWS_REGION }}
+          allowed-account-ids: ${{ inputs.aws_account_id || '431445718171' }}
+          role-session-name: ${{ inputs.environment || 'dev' }}-apply-${{ github.run_id }}
           role-duration-seconds: 3600
 
       - name: Initialize Terraform
