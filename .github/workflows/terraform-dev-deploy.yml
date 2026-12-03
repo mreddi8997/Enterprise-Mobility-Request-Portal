@@ -34,6 +34,10 @@ on:
         description: Private S3 URI prefix for saved plans.
         type: string
         required: true
+      save_plan_json:
+        description: Save the plan review JSON and show resource counts.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -132,6 +136,7 @@ jobs:
         env:
           PLAN_S3_PREFIX: ${{ inputs.plan_s3_prefix || 's3://terraform-backend-mohit/pipeline-plans/dev' }}
           PLAN_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+          SAVE_PLAN_JSON: ${{ inputs.save_plan_json }}
         run: |
           plan_uri="${PLAN_S3_PREFIX%/}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}/tfplan"
           plan_sha256="$(sha256sum tfplan | awk '{print $1}')"
@@ -139,6 +144,25 @@ jobs:
           aws s3 cp tfplan "$plan_uri" \
             --sse AES256 \
             --only-show-errors
+
+          plan_json_uri=""
+          if [[ "$SAVE_PLAN_JSON" == "true" ]]; then
+            plan_json_file="$(mktemp)"
+            trap 'rm -f -- "$plan_json_file"' EXIT
+            terraform show -json tfplan > "$plan_json_file"
+            plan_totals="$(jq -er '
+              [.resource_changes[]?.change.actions[]] as $actions
+              | "Plan: \([$actions[] | select(. == "create")] | length) to add, \([$actions[] | select(. == "update")] | length) to change, \([$actions[] | select(. == "delete")] | length) to destroy."
+            ' "$plan_json_file")"
+            printf '%s\n' "$plan_totals"
+
+            plan_json_uri="${plan_uri}.json"
+            aws s3 cp "$plan_json_file" "$plan_json_uri" \
+              --content-type application/json \
+              --metadata "source-plan-sha256=${plan_sha256}" \
+              --sse AES256 \
+              --only-show-errors
+          fi
 
           echo "plan_uri=$plan_uri" >> "$GITHUB_OUTPUT"
           echo "plan_sha256=$plan_sha256" >> "$GITHUB_OUTPUT"
@@ -149,6 +173,10 @@ jobs:
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo "- Changes: ${{ steps.plan.outputs.has_changes }}"
             echo "- Plan checksum: \`${plan_sha256}\`"
+            if [[ -n "$plan_json_uri" ]]; then
+              printf -- '- %s\n' "$plan_totals"
+              printf -- '- Review JSON: `%s`\n' "$plan_json_uri"
+            fi
             echo
             echo "Review the Generate saved plan step before approving."
           } >> "$GITHUB_STEP_SUMMARY"
